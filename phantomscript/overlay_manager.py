@@ -3,7 +3,7 @@ Overlay manager for PhantomScript.
 
 Manages multiple OverlayWindow instances (panels) and keeps their scroll
 positions synchronised through a shared ScrollEngine.  Visual settings
-(font, colour, opacity) are applied to **all** panels simultaneously.
+(font, colour, opacity, stroke) are applied to **all** panels simultaneously.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import logging
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from .i18n import t
 from .overlay_window import MODE_EDIT, MODE_OVERLAY, OverlayWindow
 from .scroll_engine import ScrollEngine
 
@@ -21,8 +22,9 @@ log = logging.getLogger(__name__)
 class OverlayManager(QObject):
     """Creates, destroys, and synchronises overlay panels."""
 
-    panel_count_changed = pyqtSignal(int)   # new panel count
-    mode_changed        = pyqtSignal(str)   # MODE_EDIT / MODE_OVERLAY
+    panel_count_changed    = pyqtSignal(int)   # new panel count
+    mode_changed           = pyqtSignal(str)   # MODE_EDIT / MODE_OVERLAY
+    panel_geometry_changed = pyqtSignal()      # emitted after drag/resize finishes
 
     def __init__(self, config, scroll_engine: ScrollEngine, parent=None):
         super().__init__(parent)
@@ -31,42 +33,56 @@ class OverlayManager(QObject):
         self._panels: list[OverlayWindow] = []
         self._mode = MODE_EDIT
 
-        # Bootstrap from config
-        panels_cfg = config.get("panels")
+        self._bootstrap_panels()
+
+    # ==================================================================
+    # Panel creation / removal / reload
+    # ==================================================================
+
+    def _bootstrap_panels(self):
+        panels_cfg = self._cfg.get("panels")
         if panels_cfg and isinstance(panels_cfg, list):
             for pcfg in panels_cfg:
                 self._create_panel(pcfg)
         if not self._panels:
             self._create_panel(None)
-
-    # ==================================================================
-    # Panel creation / removal
-    # ==================================================================
+        self._refresh_max_offset()
 
     def _create_panel(self, panel_cfg: dict | None) -> OverlayWindow:
-        panel = OverlayWindow(self._cfg)
+        panel = OverlayWindow(
+            self._cfg,
+            panel_cfg=panel_cfg,
+            initial_mode=self._mode,
+        )
+        panel.set_scroll_offset(self._engine.offset)
 
-        if panel_cfg:
-            if "geometry" in panel_cfg:
-                g = panel_cfg["geometry"]
-                panel.setGeometry(
-                    g.get("x", 200), g.get("y", 200),
-                    g.get("width", 700), g.get("height", 400),
-                )
-            if "text" in panel_cfg:
-                panel.set_text(panel_cfg.get("text", ""))
-
-        # Sync scroll
         self._engine.offset_changed.connect(panel.set_scroll_offset)
+        panel.height_changed.connect(self._refresh_max_offset)
+        panel.geometry_edited.connect(self.panel_geometry_changed.emit)
 
         self._panels.append(panel)
-
-        # Match current mode
-        if self._mode == MODE_OVERLAY:
-            panel.set_mode(MODE_OVERLAY)
-
-        panel.show()
         return panel
+
+    def _destroy_panel(self, panel: OverlayWindow):
+        for sig, slot in (
+            (self._engine.offset_changed, panel.set_scroll_offset),
+            (panel.height_changed, self._refresh_max_offset),
+            (panel.geometry_edited, self.panel_geometry_changed.emit),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        panel.close()
+        panel.deleteLater()
+
+    def reload_from_config(self):
+        """Rebuild all panels and apply visual settings from current config."""
+        for p in self._panels:
+            self._destroy_panel(p)
+        self._panels.clear()
+        self._bootstrap_panels()
+        self.panel_count_changed.emit(len(self._panels))
 
     def add_panel(self) -> int:
         """Add a new panel positioned below the last one.  Returns its index."""
@@ -90,18 +106,11 @@ class OverlayManager(QObject):
 
     def remove_panel(self, index: int) -> bool:
         """Remove panel at *index*.  Refuses if only one panel remains."""
-        if len(self._panels) <= 1:
-            return False
-        if not (0 <= index < len(self._panels)):
+        if len(self._panels) <= 1 or not (0 <= index < len(self._panels)):
             return False
 
         panel = self._panels.pop(index)
-        try:
-            self._engine.offset_changed.disconnect(panel.set_scroll_offset)
-        except (TypeError, RuntimeError):
-            pass
-        panel.close()
-        panel.deleteLater()
+        self._destroy_panel(panel)
 
         self._refresh_max_offset()
         self.panel_count_changed.emit(len(self._panels))
@@ -132,6 +141,11 @@ class OverlayManager(QObject):
     def get_text(self, index: int) -> str:
         p = self.get_panel(index)
         return p.get_text() if p else ""
+
+    def refresh_overlays(self):
+        """Repaint all panels (e.g. after language change)."""
+        for p in self._panels:
+            p.update()
 
     # ==================================================================
     # Mode switching (all panels at once)
@@ -191,7 +205,7 @@ class OverlayManager(QObject):
     def _refresh_max_offset(self):
         """Set engine max_offset to the tallest panel's height."""
         if not self._panels:
-            self._engine.set_max_offset(0)
+            self._engine.set_max_offset(0.0)
             return
         max_h = max(p.get_total_height() for p in self._panels)
         self._engine.set_max_offset(max_h)
@@ -203,14 +217,17 @@ class OverlayManager(QObject):
     def save_to_config(self):
         """Serialise every panel's text and geometry into the config."""
         data = []
+        panel_prefix = t("panel_name")
         for i, panel in enumerate(self._panels):
             g = panel.geometry()
             data.append({
-                "name": f"Панель {i + 1}",
+                "name": f"{panel_prefix} {i + 1}",
                 "text": panel.get_text(),
                 "geometry": {
-                    "x": g.x(), "y": g.y(),
-                    "width": g.width(), "height": g.height(),
+                    "x": g.x(),
+                    "y": g.y(),
+                    "width": g.width(),
+                    "height": g.height(),
                 },
             })
         self._cfg.set("panels", data)

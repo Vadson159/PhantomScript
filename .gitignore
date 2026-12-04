@@ -11,3 +11,8 @@ env.bak/
 venv.bak/
 crash.log
 config.json
+build/
+dist/
+*.spec
+*.exe
+*.zip

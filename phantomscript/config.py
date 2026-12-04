@@ -3,11 +3,18 @@ Configuration management for PhantomScript.
 Handles loading, saving, import/export, and default values via JSON.
 """
 
-import json
-import shutil
-from pathlib import Path
+from __future__ import annotations
 
-DEFAULT_CONFIG = {
+import copy
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .utils import get_app_dir
+
+DEFAULT_CONFIG: dict[str, Any] = {
     "language": "en",
     "font_family": "Segoe UI",
     "font_size": 28,
@@ -24,18 +31,19 @@ DEFAULT_CONFIG = {
     "karaoke_enabled": True,
     "karaoke_color": "#FFD700",
     "hotkeys": {
-        "play_pause":   ["space", "mouse_middle"],
-        "speed_up":     ["ctrl+up", "wheel_up"],
-        "speed_down":   ["ctrl+down", "wheel_down"],
-        "nudge_up":     ["ctrl+shift+up", ""],
-        "nudge_down":   ["ctrl+shift+down", ""],
-        "toggle_mode":  ["ctrl+shift+o", "mouse_x"],
-        "paste_text":   ["ctrl+shift+v", ""],
-        "reset_scroll": ["ctrl+shift+r", "mouse_x2"],
+        "play_pause":     ["space", "mouse_middle"],
+        "speed_up":       ["ctrl+up", "wheel_up"],
+        "speed_down":     ["ctrl+down", "wheel_down"],
+        "nudge_up":       ["ctrl+shift+up", ""],
+        "nudge_down":     ["ctrl+shift+down", ""],
+        "toggle_mode":    ["ctrl+shift+o", "mouse_x"],
+        "paste_text":     ["ctrl+shift+v", ""],
+        "reset_scroll":   ["ctrl+shift+r", "mouse_x2"],
+        "reverse_scroll": ["", ""],
     },
     "panels": [
         {
-            "name": "Панель 1",
+            "name": "Panel 1",
             "text": "",
             "geometry": {"x": 200, "y": 200, "width": 700, "height": 400},
         },
@@ -48,15 +56,15 @@ DEFAULT_CONFIG = {
     },
 }
 
-class Config:
-    """Application configuration with JSON persistence."""
 
-    def __init__(self, config_path=None):
+class Config:
+    """Application configuration with atomic JSON persistence."""
+
+    def __init__(self, config_path: str | Path | None = None):
         if config_path is None:
-            config_path = Path(__file__).parent.parent / "config.json"
+            config_path = get_app_dir() / "config.json"
         self._path = Path(config_path)
-        self._data: dict = {}
-        self._deep_copy_into(self._data, DEFAULT_CONFIG)
+        self._data: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self.load()
 
     # ------------------------------------------------------------------
@@ -69,15 +77,15 @@ class Config:
             try:
                 with open(self._path, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
-                self._deep_update(self._data, loaded)
-            except (json.JSONDecodeError, IOError, OSError):
+                if isinstance(loaded, dict):
+                    loaded.pop("window_geometry", None)  # legacy single-panel key
+                    self._deep_update(self._data, loaded)
+            except (json.JSONDecodeError, OSError):
                 pass
 
     def save(self):
-        """Save current configuration to JSON file."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._path, "w", encoding="utf-8") as fh:
-            json.dump(self._data, fh, indent=2, ensure_ascii=False)
+        """Atomically save current configuration to JSON file."""
+        self._atomic_write(self._path, self._data)
 
     # ------------------------------------------------------------------
     # Import / Export
@@ -85,43 +93,41 @@ class Config:
 
     def export_to(self, dest_path: str | Path):
         """Export current config to an external JSON file."""
-        dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest, "w", encoding="utf-8") as fh:
-            json.dump(self._data, fh, indent=2, ensure_ascii=False)
+        self._atomic_write(Path(dest_path), self._data)
 
     def import_from(self, src_path: str | Path):
         """Import config from an external JSON file (replaces current)."""
         src = Path(src_path)
         with open(src, "r", encoding="utf-8") as fh:
             loaded = json.load(fh)
-        # Reset to defaults then merge imported
-        self._data.clear()
-        self._deep_copy_into(self._data, DEFAULT_CONFIG)
+        if not isinstance(loaded, dict):
+            raise ValueError("Invalid configuration JSON root: expected object")
+        loaded.pop("window_geometry", None)
+        self._data = copy.deepcopy(DEFAULT_CONFIG)
         self._deep_update(self._data, loaded)
 
     # ------------------------------------------------------------------
     # Access
     # ------------------------------------------------------------------
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: Any = None) -> Any:
         """Get a top-level config value."""
         return self._data.get(key, default)
 
-    def set(self, key, value):
+    def set(self, key: str, value: Any):
         """Set a top-level config value."""
         self._data[key] = value
 
     @property
-    def hotkeys(self) -> dict[str, str]:
+    def hotkeys(self) -> dict[str, str | list[str]]:
         return self._data.get("hotkeys", {})
 
     @hotkeys.setter
-    def hotkeys(self, value: dict[str, str]):
+    def hotkeys(self, value: dict[str, str | list[str]]):
         self._data["hotkeys"] = value
 
     @property
-    def data(self) -> dict:
+    def data(self) -> dict[str, Any]:
         return self._data
 
     # ------------------------------------------------------------------
@@ -129,20 +135,26 @@ class Config:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _deep_update(base: dict, update: dict):
+    def _atomic_write(dest: Path, payload: dict[str, Any]):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(dest.parent), prefix=".cfg_", suffix=".tmp", text=True
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp_name, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _deep_update(base: dict[str, Any], update: dict[str, Any]):
         for key, value in update.items():
             if isinstance(value, dict) and isinstance(base.get(key), dict):
                 Config._deep_update(base[key], value)
             else:
                 base[key] = value
-
-    @staticmethod
-    def _deep_copy_into(target: dict, source: dict):
-        for key, value in source.items():
-            if isinstance(value, dict):
-                target[key] = {}
-                Config._deep_copy_into(target[key], value)
-            elif isinstance(value, list):
-                target[key] = json.loads(json.dumps(value))  # deep copy
-            else:
-                target[key] = value
